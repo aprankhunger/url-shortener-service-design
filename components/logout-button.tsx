@@ -12,8 +12,8 @@ export function LogoutButton() {
       size="sm"
       onClick={async () => {
         await api("/api/auth/logout", { method: "POST" })
-        router.push("/")
         router.refresh()
+        router.replace("/")
       }}
     >
       Sign out

@@ -22,8 +22,8 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
     setError(null)
     try {
       await api(`/api/auth/${mode}`, { method: "POST", json: { email: form.get("email"), password: form.get("password") } })
-      router.push("/dashboard")
       router.refresh()
+      router.replace("/dashboard")
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong.")
       setPending(false)
