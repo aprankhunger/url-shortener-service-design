@@ -2,7 +2,7 @@ import "server-only"
 import { customAlphabet, nanoid } from "nanoid"
 import { UAParser } from "ua-parser-js"
 import countries from "i18n-iso-countries"
-import { db, insertUrl, removeUrl, loadUrl, persistClick, persistUrl } from "@/lib/db"
+import { loadUrl, loadUrlById, loadUserUrls, loadClicks, deleteUrls, setUrlsActive, updateUrl, reserveUrlClick, persistClick, persistUrl } from "@/lib/db"
 import { hashIp, hashPassword, verifyPassword } from "@/lib/crypto"
 import { checkDestination } from "@/lib/safety"
 import type {
@@ -70,14 +70,13 @@ function parsePassword(value: unknown): string | null {
   return hashPassword(value)
 }
 
-export function isAliasAvailable(alias: string) {
-  return ALIAS_PATTERN.test(alias) && !RESERVED.has(alias.toLowerCase()) && !db().codeIndex.has(alias.toLowerCase())
+export async function isAliasAvailable(alias: string) {
+  return ALIAS_PATTERN.test(alias) && !RESERVED.has(alias.toLowerCase()) && !(await loadUrl(alias))
 }
 
 function validateAlias(alias: string) {
   if (!ALIAS_PATTERN.test(alias)) throw new LinkError("Alias must be 3–32 characters: letters, numbers, - or _.")
   if (RESERVED.has(alias.toLowerCase())) throw new LinkError("That alias is reserved.", 409)
-  if (db().codeIndex.has(alias.toLowerCase())) throw new LinkError("That alias is already taken.", 409)
 }
 
 export type CreateLinkInput = {
@@ -93,7 +92,6 @@ export async function createLink(input: CreateLinkInput, userId: string | null, 
   const destination = checkDestination(input.longUrl, ownHost)
   if (!destination.ok) throw new LinkError(destination.reason, 422)
 
-  const store = db()
   const alias = typeof input.alias === "string" ? input.alias.trim() : ""
   let code: string
   if (alias) {
@@ -101,7 +99,7 @@ export async function createLink(input: CreateLinkInput, userId: string | null, 
     code = alias
   } else {
     do code = generateCode()
-    while (store.codeIndex.has(code.toLowerCase()))
+    while (await loadUrl(code))
   }
 
   const url: UrlRecord = {
@@ -117,14 +115,18 @@ export async function createLink(input: CreateLinkInput, userId: string | null, 
     isActive: true,
     createdAt: Date.now(),
   }
-  insertUrl(store, url)
-  await persistUrl(url)
+  for (let attempt = 0; ; attempt++) {
+    if (await persistUrl(url)) break
+    if (alias) throw new LinkError("That alias is already taken.", 409)
+    if (attempt >= 4) throw new LinkError("Could not generate a unique code. Try again.", 503)
+    url.code = generateCode()
+  }
   return toPublic(url)
 }
 
-export function listLinks(userId: string, { page = 1, pageSize = 10, q = "" }: { page?: number; pageSize?: number; q?: string }): LinkListResponse {
+export async function listLinks(userId: string, { page = 1, pageSize = 10, q = "" }: { page?: number; pageSize?: number; q?: string }): Promise<LinkListResponse> {
   const needle = q.trim().toLowerCase()
-  const all = [...db().urls.values()]
+  const all = (await loadUserUrls(userId))
     .filter((url) => url.userId === userId)
     .filter((url) => !needle || url.code.toLowerCase().includes(needle) || url.longUrl.toLowerCase().includes(needle))
     .sort((a, b) => b.createdAt - a.createdAt)
@@ -139,8 +141,8 @@ export function listLinks(userId: string, { page = 1, pageSize = 10, q = "" }: {
   }
 }
 
-function getOwned(userId: string, id: string): UrlRecord {
-  const url = db().urls.get(id)
+async function getOwned(userId: string, id: string): Promise<UrlRecord> {
+  const url = await loadUrlById(id)
   if (!url || url.userId !== userId) throw new LinkError("Link not found.", 404)
   return url
 }
@@ -154,8 +156,8 @@ export type UpdateLinkInput = {
   removePassword?: unknown
 }
 
-export function updateLink(userId: string, id: string, patch: UpdateLinkInput, ownHost: string | null): PublicUrl {
-  const url = getOwned(userId, id)
+export async function updateLink(userId: string, id: string, patch: UpdateLinkInput, ownHost: string | null): Promise<PublicUrl> {
+  const url = await getOwned(userId, id)
   const next = { ...url }
   if (patch.longUrl !== undefined) {
     const destination = checkDestination(patch.longUrl, ownHost)
@@ -167,27 +169,22 @@ export function updateLink(userId: string, id: string, patch: UpdateLinkInput, o
   if (patch.clickLimit !== undefined) next.clickLimit = parseClickLimit(patch.clickLimit)
   if (patch.removePassword === true) next.passwordHash = null
   else if (patch.password) next.passwordHash = parsePassword(patch.password)
-  Object.assign(url, next)
-  return toPublic(url)
+  const saved = await updateUrl(next, userId)
+  if (!saved) throw new LinkError("Link not found.", 404)
+  return toPublic(saved)
 }
 
-export function deleteLink(userId: string, id: string) {
-  removeUrl(db(), getOwned(userId, id))
+export async function deleteLink(userId: string, id: string) {
+  await getOwned(userId, id)
+  await deleteUrls(userId, [id])
 }
 
-export function bulkAction(userId: string, ids: unknown, action: unknown) {
+export async function bulkAction(userId: string, ids: unknown, action: unknown) {
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100) throw new LinkError("Select between 1 and 100 links.")
   if (action !== "enable" && action !== "disable" && action !== "delete") throw new LinkError("Unknown bulk action.")
-  const store = db()
-  let affected = 0
-  for (const id of ids) {
-    const url = typeof id === "string" ? store.urls.get(id) : undefined
-    if (!url || url.userId !== userId) continue
-    if (action === "delete") removeUrl(store, url)
-    else url.isActive = action === "enable"
-    affected++
-  }
-  return affected
+  const selected = [...new Set(ids.filter((id): id is string => typeof id === "string"))]
+  if (!selected.length) return 0
+  return action === "delete" ? deleteUrls(userId, selected) : setUrlsActive(userId, selected, action === "enable")
 }
 
 export type ResolveResult =
@@ -195,20 +192,9 @@ export type ResolveResult =
   | { status: "password"; url: UrlRecord }
   | { status: "not_found" | "disabled" | "expired" | "exhausted" }
 
-/** Hot path: one indexed Map lookup plus a few comparisons. */
+/** Read persisted state rather than a process-local cache. */
 export async function resolveCodePersistent(code: string): Promise<ResolveResult> {
-  const stored = await loadUrl(code)
-  if (stored) {
-    const store = db()
-    insertUrl(store, stored)
-  }
-  return resolveCode(code)
-}
-
-export function resolveCode(code: string): ResolveResult {
-  const store = db()
-  const id = store.codeIndex.get(code.toLowerCase())
-  const url = id ? store.urls.get(id) : undefined
+  const url = await loadUrl(code)
   if (!url) return { status: "not_found" }
   const status = linkStatus(url)
   if (status !== "active") return { status }
@@ -216,11 +202,9 @@ export function resolveCode(code: string): ResolveResult {
   return { status: "ok", url }
 }
 
-/** Reserves a click synchronously so click limits can't be exceeded under load. */
-export function reserveClick(url: UrlRecord): boolean {
-  if (url.clickLimit !== null && url.clicks >= url.clickLimit) return false
-  url.clicks++
-  return true
+/** The conditional database update enforces click limits across instances. */
+export async function reserveClick(url: UrlRecord): Promise<boolean> {
+  return reserveUrlClick(url.id)
 }
 
 export function verifyLinkPassword(url: UrlRecord, password: unknown) {
@@ -249,8 +233,6 @@ function referrerHost(referrer: string | null, ownHost: string | null) {
 
 /** Runs after the redirect response has been sent. */
 export async function logClick(urlId: string, ctx: ClickContext, ownHost: string | null) {
-  const clicks = db().clicksByUrl.get(urlId)
-  if (!clicks) return
   const ua = UAParser(ctx.userAgent)
   const click: ClickRecord = {
     id: nanoid(),
@@ -267,8 +249,7 @@ export async function logClick(urlId: string, ctx: ClickContext, ownHost: string
     longitude: ctx.longitude,
     ipHash: hashIp(ctx.ip),
   }
-  clicks.push(click)
-  await persistClick(click, db().urls.get(urlId)?.clicks ?? clicks.length)
+  await persistClick(click)
 }
 
 function tally(values: string[], limit = 8): Breakdown[] {
@@ -293,9 +274,9 @@ function lowerBound(clicks: ClickRecord[], time: number) {
 
 const regionNames = new Intl.DisplayNames(["en"], { type: "region" })
 
-export function getAnalytics(userId: string, id: string, from: number, to: number): AnalyticsResponse {
-  const url = getOwned(userId, id)
-  const all = db().clicksByUrl.get(url.id) ?? []
+export async function getAnalytics(userId: string, id: string, from: number, to: number): Promise<AnalyticsResponse> {
+  const url = await getOwned(userId, id)
+  const all = await loadClicks(url.id)
   const clicks = all.slice(lowerBound(all, from), lowerBound(all, to + 1))
 
   const day = 86_400_000

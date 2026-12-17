@@ -1,86 +1,182 @@
 import "server-only"
 import { nanoid } from "nanoid"
 import { hashIp, hashPassword } from "@/lib/crypto"
+import { ServiceError } from "@/lib/service-error"
 import type { ClickRecord, UrlRecord, User } from "@/lib/types"
 import postgres from "postgres"
 
-const sql = postgres(process.env.POSTGRES_URL ?? process.env.POSTGRES_PRISMA_URL ?? "", { prepare: false, max: 1 })
+let sql: ReturnType<typeof postgres> | undefined
 let schemaPromise: Promise<void> | null = null
 
+function connection() {
+  const url = process.env.POSTGRES_URL || process.env.POSTGRES_PRISMA_URL || process.env.DATABASE_URL
+  if (!url) throw new ServiceError("Database is not configured. Set DATABASE_URL in .env.local and restart the app.")
+  return sql ??= postgres(url, { prepare: false, max: 1, connect_timeout: 10, idle_timeout: 20, onnotice: () => {} })
+}
+
 export function ensurePersistentSchema() {
+  const client = connection()
   if (!schemaPromise) {
     schemaPromise = (async () => {
-      await sql`CREATE TABLE IF NOT EXISTS snip_links (
-        id text PRIMARY KEY,
-        code text UNIQUE NOT NULL,
-        long_url text NOT NULL,
-        user_id text,
-        custom_alias boolean NOT NULL DEFAULT false,
-        expires_at bigint,
-        password_hash text,
-        click_limit integer,
-        clicks integer NOT NULL DEFAULT 0,
-        is_active boolean NOT NULL DEFAULT true,
+      await client`CREATE TABLE IF NOT EXISTS snip_users (
+        id text PRIMARY KEY, email text UNIQUE NOT NULL, password_hash text NOT NULL, created_at bigint NOT NULL
+      )`
+      await client`CREATE TABLE IF NOT EXISTS snip_links (
+        id text PRIMARY KEY, code text UNIQUE NOT NULL, long_url text NOT NULL, user_id text,
+        custom_alias boolean NOT NULL DEFAULT false, expires_at bigint, password_hash text,
+        click_limit integer, clicks integer NOT NULL DEFAULT 0, is_active boolean NOT NULL DEFAULT true,
         created_at bigint NOT NULL
       )`
-      await sql`CREATE INDEX IF NOT EXISTS snip_links_code_idx ON snip_links (lower(code))`
-      await sql`CREATE TABLE IF NOT EXISTS snip_clicks (
-        id text PRIMARY KEY,
-        url_id text NOT NULL REFERENCES snip_links(id) ON DELETE CASCADE,
-        timestamp bigint NOT NULL,
-        referrer text NOT NULL,
-        user_agent text NOT NULL,
-        device text NOT NULL,
-        browser text NOT NULL,
-        os text NOT NULL,
-        country text,
-        city text,
-        latitude double precision,
-        longitude double precision,
-        ip_hash text NOT NULL
+      await client`CREATE UNIQUE INDEX IF NOT EXISTS snip_links_code_unique_idx ON snip_links (lower(code))`
+      await client`CREATE INDEX IF NOT EXISTS snip_links_user_created_idx ON snip_links (user_id, created_at)`
+      await client`CREATE TABLE IF NOT EXISTS snip_clicks (
+        id text PRIMARY KEY, url_id text NOT NULL REFERENCES snip_links(id) ON DELETE CASCADE,
+        timestamp bigint NOT NULL, referrer text NOT NULL, user_agent text NOT NULL,
+        device text NOT NULL, browser text NOT NULL, os text NOT NULL, country text, city text,
+        latitude double precision, longitude double precision, ip_hash text NOT NULL
       )`
-      await sql`CREATE INDEX IF NOT EXISTS snip_clicks_url_timestamp_idx ON snip_clicks (url_id, timestamp)`
-    })()
+      await client`CREATE INDEX IF NOT EXISTS snip_clicks_url_timestamp_idx ON snip_clicks (url_id, timestamp)`
+    })().catch((error) => { schemaPromise = null; throw error })
   }
   return schemaPromise
 }
 
-export async function persistUrl(url: UrlRecord) {
-  await ensurePersistentSchema()
-  await sql`INSERT INTO snip_links ${sql(urlToRow(url))}
-    ON CONFLICT (id) DO UPDATE SET code=EXCLUDED.code, long_url=EXCLUDED.long_url,
-      password_hash=EXCLUDED.password_hash, expires_at=EXCLUDED.expires_at,
-      click_limit=EXCLUDED.click_limit, clicks=EXCLUDED.clicks, is_active=EXCLUDED.is_active`
+export async function queryDatabase<T>(query: (client: ReturnType<typeof postgres>) => Promise<T>): Promise<T> {
+  try {
+    await ensurePersistentSchema()
+    return await query(connection())
+  } catch (error) {
+    if (error instanceof ServiceError) throw error
+    if (error instanceof postgres.PostgresError && error.code === "23505") throw error
+    // Never include connection strings or raw database errors in the response/logs.
+    throw new ServiceError("Cannot connect to the database or initialize its tables. Check DATABASE_URL, database availability, and schema permissions.")
+  }
+}
+
+export async function findUser(value: string, by: "id" | "email"): Promise<User | null> {
+  return queryDatabase(async (client) => {
+    const rows = by === "id"
+      ? await client`SELECT * FROM snip_users WHERE id = ${value} LIMIT 1`
+      : await client`SELECT * FROM snip_users WHERE email = ${value} LIMIT 1`
+    const row = rows[0]
+    return row ? { id: row.id, email: row.email, passwordHash: row.password_hash, createdAt: Number(row.created_at) } : null
+  })
+}
+
+export async function insertUser(user: User): Promise<boolean> {
+  return queryDatabase(async (client) => {
+    const rows = await client`INSERT INTO snip_users (id, email, password_hash, created_at)
+      VALUES (${user.id}, ${user.email}, ${user.passwordHash}, ${user.createdAt})
+      ON CONFLICT (email) DO NOTHING RETURNING id`
+    return rows.length > 0
+  })
+}
+
+export async function ensureDemoUser() {
+  if (await findUser(DEMO_EMAIL, "email")) return
+  const store = demoStore()
+  const user = store.users.get(store.emailIndex.get(DEMO_EMAIL)!)!
+  await queryDatabase(async (client) => {
+    await client.begin(async (tx) => {
+      const inserted = await tx`INSERT INTO snip_users (id, email, password_hash, created_at)
+        VALUES (${user.id}, ${user.email}, ${user.passwordHash}, ${user.createdAt})
+        ON CONFLICT (email) DO NOTHING RETURNING id`
+      if (!inserted.length) return
+      for (const url of store.urls.values()) {
+        const links = await tx`INSERT INTO snip_links ${tx(urlToRow(url))} ON CONFLICT DO NOTHING RETURNING id`
+        if (!links.length) continue
+        const clicks = store.clicksByUrl.get(url.id) ?? []
+        if (clicks.length) await tx`INSERT INTO snip_clicks ${tx(clicks.map(clickToRow))}`
+      }
+    })
+  })
+}
+
+export async function persistUrl(url: UrlRecord): Promise<boolean> {
+  return queryDatabase(async (client) => {
+    const rows = await client`INSERT INTO snip_links ${client(urlToRow(url))}
+      ON CONFLICT DO NOTHING RETURNING id`
+    return rows.length > 0
+  })
+}
+
+export async function updateUrl(url: UrlRecord, userId: string) {
+  return queryDatabase(async (client) => {
+    const rows = await client`UPDATE snip_links SET long_url = ${url.longUrl},
+      password_hash = ${url.passwordHash}, expires_at = ${url.expiresAt}, click_limit = ${url.clickLimit},
+      is_active = ${url.isActive} WHERE id = ${url.id} AND user_id = ${userId} RETURNING *`
+    return rows[0] ? rowToUrl(rows[0]) : null
+  })
 }
 
 export async function loadUrl(code: string): Promise<UrlRecord | null> {
-  await ensurePersistentSchema()
-  const rows = await sql`SELECT id, code, long_url, user_id, custom_alias, expires_at, password_hash, click_limit, clicks, is_active, created_at
-    FROM snip_links WHERE lower(code) = lower(${code}) LIMIT 1`
-  const row = rows[0]
-  if (!row) return null
-  return rowToUrl(row)
+  return queryDatabase(async (client) => {
+    const rows = await client`SELECT * FROM snip_links WHERE lower(code) = lower(${code}) LIMIT 1`
+    return rows[0] ? rowToUrl(rows[0]) : null
+  })
 }
 
-export async function persistClick(click: ClickRecord, clicks: number) {
-  await ensurePersistentSchema()
-  await sql.begin(async (tx) => {
-    await tx`INSERT INTO snip_clicks ${tx(clickToRow(click))} ON CONFLICT (id) DO NOTHING`
-    await tx`UPDATE snip_links SET clicks = ${clicks} WHERE id = ${click.urlId}`
+export async function loadUrlById(id: string): Promise<UrlRecord | null> {
+  return queryDatabase(async (client) => {
+    const rows = await client`SELECT * FROM snip_links WHERE id = ${id} LIMIT 1`
+    return rows[0] ? rowToUrl(rows[0]) : null
+  })
+}
+
+export async function loadUserUrls(userId: string): Promise<UrlRecord[]> {
+  return queryDatabase(async (client) => {
+    const rows = await client`SELECT * FROM snip_links WHERE user_id = ${userId} ORDER BY created_at DESC`
+    return rows.map(rowToUrl)
+  })
+}
+
+export async function deleteUrls(userId: string, ids: string[]): Promise<number> {
+  return queryDatabase(async (client) => {
+    const rows = await client`DELETE FROM snip_links WHERE user_id = ${userId} AND id IN ${client(ids)} RETURNING id`
+    return rows.length
+  })
+}
+
+export async function setUrlsActive(userId: string, ids: string[], active: boolean): Promise<number> {
+  return queryDatabase(async (client) => {
+    const rows = await client`UPDATE snip_links SET is_active = ${active}
+      WHERE user_id = ${userId} AND id IN ${client(ids)} RETURNING id`
+    return rows.length
+  })
+}
+
+export async function reserveUrlClick(id: string): Promise<boolean> {
+  return queryDatabase(async (client) => {
+    const rows = await client`UPDATE snip_links SET clicks = clicks + 1 WHERE id = ${id}
+      AND is_active = true AND (expires_at IS NULL OR expires_at > ${Date.now()})
+      AND (click_limit IS NULL OR clicks < click_limit) RETURNING id`
+    return rows.length > 0
+  })
+}
+
+export async function persistClick(click: ClickRecord) {
+  await queryDatabase(async (client) => {
+    // A deleted link must not be recreated by delayed analytics work.
+    await client`INSERT INTO snip_clicks ${client(clickToRow(click))} ON CONFLICT (id) DO NOTHING`
+  })
+}
+
+export async function loadClicks(id: string): Promise<ClickRecord[]> {
+  return queryDatabase(async (client) => {
+    const rows = await client`SELECT * FROM snip_clicks WHERE url_id = ${id} ORDER BY timestamp`
+    return rows.map((row) => ({ id: row.id, urlId: row.url_id, timestamp: Number(row.timestamp),
+      referrer: row.referrer, userAgent: row.user_agent, device: row.device, browser: row.browser,
+      os: row.os, country: row.country, city: row.city, latitude: row.latitude, longitude: row.longitude, ipHash: row.ip_hash }))
   })
 }
 
 function urlToRow(url: UrlRecord) { return { id: url.id, code: url.code, long_url: url.longUrl, user_id: url.userId, custom_alias: url.customAlias, expires_at: url.expiresAt, password_hash: url.passwordHash, click_limit: url.clickLimit, clicks: url.clicks, is_active: url.isActive, created_at: url.createdAt } }
-function rowToUrl(row: any): UrlRecord { return { id: row.id, code: row.code, longUrl: row.long_url, userId: row.user_id, customAlias: row.custom_alias, expiresAt: row.expires_at == null ? null : Number(row.expires_at), passwordHash: row.password_hash, clickLimit: row.click_limit == null ? null : Number(row.click_limit), clicks: Number(row.clicks), isActive: row.is_active, createdAt: Number(row.created_at) } }
+function rowToUrl(row: postgres.Row): UrlRecord { return { id: row.id, code: row.code, longUrl: row.long_url, userId: row.user_id, customAlias: row.custom_alias, expiresAt: row.expires_at == null ? null : Number(row.expires_at), passwordHash: row.password_hash, clickLimit: row.click_limit == null ? null : Number(row.click_limit), clicks: Number(row.clicks), isActive: row.is_active, createdAt: Number(row.created_at) } }
 function clickToRow(click: ClickRecord) { return { id: click.id, url_id: click.urlId, timestamp: click.timestamp, referrer: click.referrer, user_agent: click.userAgent, device: click.device, browser: click.browser, os: click.os, country: click.country, city: click.city, latitude: click.latitude, longitude: click.longitude, ip_hash: click.ipHash } }
 
 /**
- * In-memory stand-in for MongoDB. Each Map mirrors a collection plus the index
- * the real deployment would declare:
- *   urls.code      -> unique index      (codeIndex)
- *   users.email    -> unique index      (emailIndex)
- *   clicks.urlId   -> compound index    (clicksByUrl, kept sorted by timestamp)
- * Data resets when the server process restarts.
+ * Sample data used only when initializing the public demo account.
+ * Real accounts, links, and analytics are always read from PostgreSQL.
  */
 type Store = {
   users: Map<string, User>
@@ -93,7 +189,7 @@ type Store = {
 const STORE_VERSION = 2
 const globalForStore = globalThis as unknown as { __snipStore?: Store; __snipStoreVersion?: number }
 
-export function db(): Store {
+function demoStore(): Store {
   if (!globalForStore.__snipStore || globalForStore.__snipStoreVersion !== STORE_VERSION) {
     globalForStore.__snipStoreVersion = STORE_VERSION
     const store: Store = {
@@ -156,7 +252,7 @@ function seed(store: Store) {
   const now = Date.now()
   const day = 86_400_000
   const user: User = {
-    id: nanoid(),
+    id: "snip-demo-user",
     email: DEMO_EMAIL,
     passwordHash: hashPassword(DEMO_PASSWORD),
     createdAt: now - 45 * day,
@@ -184,7 +280,7 @@ function seed(store: Store) {
 
   for (const [index, entry] of demoLinks.entries()) {
     const url: UrlRecord = {
-      id: nanoid(),
+      id: `snip-demo-${entry.code}`,
       code: entry.code,
       longUrl: entry.longUrl,
       userId: user.id,
@@ -206,7 +302,7 @@ function seed(store: Store) {
       clicks.push({
         id: nanoid(),
         urlId: url.id,
-        timestamp: now - ageDays * day,
+        timestamp: Math.floor(now - ageDays * day),
         referrer: pick(REFERRERS, REFERRER_WEIGHTS),
         userAgent: "seed",
         device,
@@ -214,8 +310,8 @@ function seed(store: Store) {
         os: device === "desktop" ? pick(["Windows", "macOS", "Linux"], [50, 40, 10]) : pick(OSES.slice(2, 4), OS_WEIGHTS.slice(2, 4)),
         country,
         city,
- latitude,
- longitude,
+        latitude,
+        longitude,
         ipHash: hashIp(`seed-${Math.floor(rand() * entry.clicks * 0.7)}`),
       })
     }

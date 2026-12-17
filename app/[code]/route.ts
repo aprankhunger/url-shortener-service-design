@@ -11,7 +11,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
   if (result.status === "password") {
     return NextResponse.redirect(new URL(`/p/${encodeURIComponent(result.url.code)}`, request.url), { status: 302, headers: NO_STORE })
   }
-  if (result.status !== "ok" || !reserveClick(result.url)) {
+  if (result.status !== "ok" || !(await reserveClick(result.url))) {
     const reason = result.status === "ok" ? "exhausted" : result.status
     return NextResponse.redirect(new URL(`/unavailable?reason=${reason}`, request.url), { status: 302, headers: NO_STORE })
   }

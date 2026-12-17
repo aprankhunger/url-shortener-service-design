@@ -4,11 +4,11 @@ import { bulkAction } from "@/lib/links"
 import { errorResponse, readJson, unauthorized } from "@/lib/http"
 
 export async function POST(request: Request) {
-  const user = await getCurrentUser()
-  if (!user) return unauthorized()
   try {
+    const user = await getCurrentUser()
+    if (!user) return unauthorized()
     const { ids, action } = await readJson(request)
-    return NextResponse.json({ affected: bulkAction(user.id, ids, action) })
+    return NextResponse.json({ affected: await bulkAction(user.id, ids, action) })
   } catch (error) {
     return errorResponse(error)
   }

@@ -1,6 +1,7 @@
 import "server-only"
 import { NextResponse } from "next/server"
 import { LinkError, type ClickContext } from "@/lib/links"
+import { ServiceError } from "@/lib/service-error"
 import { clientIp } from "@/lib/rate-limit"
 
 export function requestHost(headers: Headers): string | null {
@@ -32,8 +33,9 @@ export async function readJson(request: Request): Promise<Record<string, unknown
 }
 
 export function errorResponse(error: unknown) {
+  if (error instanceof ServiceError) return NextResponse.json({ error: error.message }, { status: error.status })
   if (error instanceof LinkError) return NextResponse.json({ error: error.message }, { status: error.status })
-  console.error("[snip] unexpected error", error)
+  console.error("[snip] unexpected request failure")
   return NextResponse.json({ error: "Something went wrong." }, { status: 500 })
 }
 

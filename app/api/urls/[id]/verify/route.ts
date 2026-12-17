@@ -1,5 +1,5 @@
 import { after, NextResponse } from "next/server"
-import { logClick, reserveClick, resolveCode, verifyLinkPassword } from "@/lib/links"
+import { logClick, reserveClick, resolveCodePersistent, verifyLinkPassword } from "@/lib/links"
 import { clickContext, readJson, requestHost } from "@/lib/http"
 import { clientIp, rateLimit, tooManyRequests } from "@/lib/rate-limit"
 
@@ -9,7 +9,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const limit = rateLimit(`verify:${code}:${clientIp(request.headers)}`, 5, 60_000)
   if (!limit.ok) return tooManyRequests(limit.retryAfter)
 
-  const result = resolveCode(code)
+  const result = await resolveCodePersistent(code)
   if (result.status === "ok") return NextResponse.json({ url: `/${result.url.code}` })
   if (result.status !== "password") return NextResponse.json({ error: "This link is no longer available." }, { status: 410 })
 
@@ -17,7 +17,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   if (!verifyLinkPassword(result.url, password)) {
     return NextResponse.json({ error: "Incorrect password." }, { status: 401 })
   }
-  if (!reserveClick(result.url)) return NextResponse.json({ error: "This link has reached its click limit." }, { status: 410 })
+  if (!(await reserveClick(result.url))) return NextResponse.json({ error: "This link has reached its click limit." }, { status: 410 })
 
   const ctx = clickContext(request.headers)
   const host = requestHost(request.headers)

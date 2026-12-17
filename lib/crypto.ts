@@ -1,14 +1,15 @@
 import "server-only"
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto"
 
+import { ServiceError } from "@/lib/service-error"
+
 const globalForSecret = globalThis as unknown as { __snipSecret?: Buffer }
 
 export function serverSecret(): Buffer {
   if (!globalForSecret.__snipSecret) {
-    const configuredSecret = process.env.SNIP_SESSION_SECRET ?? process.env.SUPABASE_JWT_SECRET
-    globalForSecret.__snipSecret = configuredSecret
-      ? createHash("sha256").update(configuredSecret).digest()
-      : randomBytes(32)
+    const configuredSecret = process.env.SNIP_SESSION_SECRET || process.env.SUPABASE_JWT_SECRET
+    if (!configuredSecret) throw new ServiceError("Session signing is not configured. Set SNIP_SESSION_SECRET in .env.local and restart the app.")
+    globalForSecret.__snipSecret = createHash("sha256").update(configuredSecret).digest()
   }
   return globalForSecret.__snipSecret
 }
